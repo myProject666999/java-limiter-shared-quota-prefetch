@@ -120,6 +120,41 @@ interface Permit extends AutoCloseable {
 
 槽位全满时 `execute()`/`call()` 抛 `IllegalStateException`；`call()` 还会把任务抛出的受检异常包成 `IllegalStateException`（原始异常作为 cause）。
 
+## `SharedQuotaLimiter`
+
+```java
+static Builder builder(String name, int maxPermits, Duration window, QuotaStore store);
+static SharedQuotaLimiter create(String name, int maxPermits, Duration window, int batch,
+                                 QuotaStore store);
+
+int maxPermits();
+int batchSize();          // 有效批量，已钳到 max(1, maxPermits / 2)
+long windowMillis();
+boolean isDegraded();     // 最近一次存储调用失败
+int storeFailureCount();
+String lastStoreFailure(); // 只含异常类名，绝不含消息
+boolean isClosed();
+void close();             // 把未用完的本地余额退回存储
+
+Builder batch(int batch);
+Builder clock(Clock clock);           // 默认 Clock.systemUTC()
+Builder expectedInstances(int n);      // 默认 1，供保守份额使用
+Builder onStoreFailure(StoreFailurePolicy policy); // 默认 REJECT
+```
+
+跨实例的固定窗口。每个实例从存储按批领取、在本地消耗，集中存储只在换批时被调用一次。窗口编号取 `Math.floorDiv(clock.millis(), windowMillis)`；不是整毫秒的窗口长度直接拒绝。传给存储的永远是完整编号，只有本地 32 位的标记会被截断。窗口结束时本地没用的额度作废（每个实例每窗最多一个有效批量）。同一实例上领取在途时，第二个线程直接拒绝而不是等待。跨边界发起的领取仍记在发起它的那个窗口。
+
+`StoreFailurePolicy.REJECT`（默认）在存储抛异常时拒绝；`CONSERVATIVE_SHARE` 在本实例本窗已放行数（含此前从存储领到的）小于 `limit / expectedInstances` 时本地放行。降级状态通过上面的只读方法暴露，其中绝不包含异常消息。`close()` 退回本地余额，之后所有 `tryAcquire` 返回 `false`。
+
+## `QuotaStore`（接口）
+
+```java
+int acquire(long window, int limit, int requested); // 原子；返回实际领到的数量
+void release(long window, int permits);             // 原子；仅限同一窗口
+```
+
+共享后端需要提供的两个原子操作。库只提供 `InMemoryQuotaStore`（一个 `synchronized` 的 map，供测试、示例和单进程使用），不实现任何外部后端。
+
 ## 异常
 
 | 异常 | 触发条件 |
@@ -145,5 +180,6 @@ interface Permit extends AutoCloseable {
 | `SlidingWindowLimiter` | `slotCount` 次原子读 + 1 次 CAS，外加一次回滚校验读 |
 | `WarmUpTokenBucketLimiter` | 1 次原子读 + 1 次 CAS（爬升曲线由时钟现算） |
 | `ConcurrencyLimiter` | 1 次原子读 + 1 次 CAS |
+| `SharedQuotaLimiter` | 本地有余额时 1 次原子读 + 1 次 CAS；余额用完才访问存储 |
 
 无论放行还是拒绝都不分配对象；阻塞版只是把线程 park 住，同样不分配。

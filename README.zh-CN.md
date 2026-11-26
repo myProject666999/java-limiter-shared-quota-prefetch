@@ -14,7 +14,7 @@
 <img alt="许可：Apache 2.0" src="https://img.shields.io/github/license/onblog/java-limiter?style=flat-square">
 <img alt="Java 8+" src="https://img.shields.io/badge/Java-8%2B-f89820?style=flat-square">
 <img alt="运行时依赖：0" src="https://img.shields.io/badge/runtime_deps-0-2f7d52?style=flat-square">
-<img alt="单元测试：58" src="https://img.shields.io/badge/tests-58-3f7d3e?style=flat-square">
+<img alt="单元测试：90" src="https://img.shields.io/badge/tests-90-3f7d3e?style=flat-square">
 
 <br/><br/>
 
@@ -49,6 +49,7 @@
 - **每次调用零分配**：无论流量多大，一个限流器只持有固定的几个 `long`。
 - **Java 8 字节码**：class 文件版本 52，带 `Automatic-Module-Name: io.github.onblog.limiter`；同一个产物从 Java 8 跑到 25，classpath 与 module path 都能用。
 - **六种算法共用一个接口**：把令牌桶换成滚动窗口，调用处一行都不用改；而且没有任何一种算法是另一种改个名字。
+- **实例间共享一份配额**：`SharedQuotaLimiter` 从可插拔的 `QuotaStore` 按批领取额度、在本地消耗，N 个实例共享一个上限，而不必每次请求都访问集中存储。库只提供接口和一份内存实现；接 Redis、数据库行等后端各实现两个方法即可。
 
 ## 引入
 
@@ -94,6 +95,7 @@ if (limiter.tryAcquire()) {
 | `FixedWindowLimiter` | 固定窗口内不超过 N 次，一个 `AtomicLong` | 流量极高、精度要求宽松 |
 | `WarmUpTokenBucketLimiter` | 令牌桶，但冷启动时只有 1/3 速率，之后按预热时长线性爬升 | 刚启动就承载流量的服务：缓存是空的、代码没 JIT、Pod 刚拉起 |
 | `ConcurrencyLimiter` | 限的是**同时在飞**的许可数，不是每秒次数 | 保护线程池、连接池、响应慢的下游 |
+| `SharedQuotaLimiter` | 跨实例的固定窗口，经 `QuotaStore` 按批领取 | 想要整个集群一个上限，又不想每次请求都访问集中存储 |
 
 `TokenBucketLimiter` 与 `LeakyBucketLimiter` 共用同一套虚拟调度内核（GCRA），区别只在突发容忍度——不是同一份代码改个名字，详见[算法原理](https://limiter.wordtk.com/zh-CN/algorithms)。
 
@@ -132,6 +134,17 @@ try (ConcurrencyLimiter.Permit slot = pool.tryEnter()) {
 ```java
 RateLimiter search = RateLimiters.warmUpTokenBucket("search", 600, Duration.ofMinutes(2));
 ```
+
+**多实例共享一份配额**——每个实例按批领取、在本地消耗，集中存储只在换批时被访问一次，而不是每次请求：整个集群共用每秒 100 次，而不是每个实例各自 100 次：
+
+```java
+QuotaStore store = new InMemoryQuotaStore();   // 生产环境换成接 Redis/数据库的 QuotaStore
+SharedQuotaLimiter limiter = SharedQuotaLimiter.create("api", 100, Duration.ofSeconds(1), 10, store);
+
+if (limiter.tryAcquire()) { ... }              // 本地还有余额时，不访问集中存储
+```
+
+批量会被钳在 `max(1, limit / 2)` 以内，避免一个实例独占整窗。窗口结束时本地没用完的额度作废——每个实例每窗最多浪费一个批量。`Clock` 可注入便于测试，`close()` 会把未用完的余额退回存储。
 
 **Spring Boot 中注册成 Bean**：
 
@@ -179,7 +192,7 @@ public class RateLimitFilter implements Filter {
 ## 本地构建
 
 ```bash
-mvn clean verify          # 编译 + 58 个单测 + 打包
+mvn clean verify          # 编译 + 90 个单测 + 打包
 mvn -P release package    # 额外生成 sources/javadoc 并签名
 mvn -P release deploy     # 上传签名后的 bundle 到 Maven 中央仓库
 ```

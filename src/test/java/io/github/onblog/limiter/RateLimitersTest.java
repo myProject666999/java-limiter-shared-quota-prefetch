@@ -47,6 +47,9 @@ class RateLimitersTest {
 
     @Test
     void everyImplementationHonoursTheSharedContract() {
+        // SharedQuotaLimiter is deliberately absent: this contract requires a free permit right after
+        // construction, but a shared-quota instance starts with a zero local balance and only fills it
+        // on its first store fetch. Its behaviour is covered by SharedQuotaLimiterTest instead.
         RateLimiter[] limiters = {
                 RateLimiters.tokenBucket("a", 2),
                 RateLimiters.leakyBucket("b", 2),

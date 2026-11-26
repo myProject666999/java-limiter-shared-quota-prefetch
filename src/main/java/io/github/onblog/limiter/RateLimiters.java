@@ -20,6 +20,10 @@ import java.time.Duration;
  * // Full speed after two minutes, one third of the rate before that.
  * RateLimiter warming   = RateLimiters.warmUpTokenBucket("search", 600, Duration.ofMinutes(2));
  * }</pre>
+ *
+ * <p>{@link SharedQuotaLimiter} is not here: it needs a {@link QuotaStore} and a clock, so it has its
+ * own builder. It also starts with a zero local balance rather than a free permit, which is why it is
+ * not part of the shared contract test.
  */
 public final class RateLimiters {
 

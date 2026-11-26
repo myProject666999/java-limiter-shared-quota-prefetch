@@ -4,7 +4,7 @@
 
 # java-limiter · 疾限
 
-**Lock-free rate limiting for Java 8+ — six algorithms in one 18 KB jar, zero runtime dependencies, no background threads.**
+**Lock-free rate limiting for Java 8+ — six single-process algorithms plus a shared-quota limiter in one 18 KB jar, zero runtime dependencies, no background threads.**
 
 <a href="https://limiter.wordtk.com"><img alt="Live docs" src="https://img.shields.io/badge/%E2%96%B6_Live_Docs-limiter.wordtk.com-2563eb?style=for-the-badge"></a>
 
@@ -14,7 +14,7 @@
 <img alt="License: Apache 2.0" src="https://img.shields.io/github/license/onblog/java-limiter?style=flat-square">
 <img alt="Java 8+" src="https://img.shields.io/badge/Java-8%2B-f89820?style=flat-square">
 <img alt="Runtime dependencies: 0" src="https://img.shields.io/badge/runtime_deps-0-2f7d52?style=flat-square">
-<img alt="Tests: 58" src="https://img.shields.io/badge/tests-58-3f7d3e?style=flat-square">
+<img alt="Tests: 90" src="https://img.shields.io/badge/tests-90-3f7d3e?style=flat-square">
 
 <br/><br/>
 
@@ -57,6 +57,10 @@
   the same artifact runs on Java 8 through 25, on the classpath or the module path.
 - **Six algorithms behind one interface** — swap a token bucket for a rolling window without touching
   the call sites, and no algorithm is a relabelled copy of another.
+- **One budget across instances** — `SharedQuotaLimiter` takes permits from a pluggable `QuotaStore`
+  in batches and spends them locally, so N instances share one limit without a store round-trip per
+  request. The library ships an in-memory store and the interface only; any backend (Redis, a DB
+  row) implements two methods.
 
 ## Install
 
@@ -102,6 +106,7 @@ A rejected request is not an error: `tryAcquire` returns `false`, and nothing is
 | `FixedWindowLimiter` | At most N permits per aligned window, one `AtomicLong` | Very high traffic with loose accuracy needs |
 | `WarmUpTokenBucketLimiter` | Starts at one third of the rate, ramps up over a period | Services that are cold right after start-up: empty caches, un-JITed code, fresh pods |
 | `ConcurrencyLimiter` | Caps how many permits are held **at once**, not how many per second | Protecting thread pools, connection pools and slow downstreams |
+| `SharedQuotaLimiter` | At most N permits per aligned window **across instances**, via a batched `QuotaStore` | One fleet-wide limit without a store call per request |
 
 `TokenBucketLimiter` and `LeakyBucketLimiter` share the same virtual-scheduling core (GCRA) and differ
 only in burst tolerance, so neither is a relabelled copy of the other — see
@@ -143,6 +148,21 @@ try (ConcurrencyLimiter.Permit slot = pool.tryEnter()) {
 ```java
 RateLimiter search = RateLimiters.warmUpTokenBucket("search", 600, Duration.ofMinutes(2));
 ```
+
+**Share one budget across instances** — every instance fetches a batch and spends it locally, so the
+store is hit once per batch, not once per request. The same 100-per-second limit applies to the whole
+fleet rather than each instance:
+
+```java
+QuotaStore store = new InMemoryQuotaStore();   // replace with your Redis/DB-backed QuotaStore in production
+SharedQuotaLimiter limiter = SharedQuotaLimiter.create("api", 100, Duration.ofSeconds(1), 10, store);
+
+if (limiter.tryAcquire()) { ... }              // no store round-trip while local permits last
+```
+
+The batch is clamped to `max(1, limit / 2)` so one instance cannot take the whole window. Unspent
+permits are forfeited at the window boundary — at most one batch per instance per window. The
+`Clock` is injectable for tests, and `close()` returns the unspent balance to the store.
 
 **Spring Boot** — one bean, injected wherever it is needed:
 
@@ -190,7 +210,7 @@ More in the [guide](https://limiter.wordtk.com/en/guide).
 ## Build from source
 
 ```bash
-mvn clean verify          # compile, test (58 cases), package
+mvn clean verify          # compile, test (90 cases), package
 mvn -P release package    # additionally attach sources/javadoc and sign
 mvn -P release deploy     # upload the signed bundle to the Maven Central Portal
 ```

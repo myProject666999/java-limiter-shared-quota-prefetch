@@ -23,6 +23,9 @@ import java.util.concurrent.locks.LockSupport;
  *   <li>{@link ConcurrencyLimiter} — caps how many permits are held at once instead of how many per
  *       second. A permit there is a slot: every {@code tryAcquire()} needs a matching
  *       {@link ConcurrencyLimiter#release()}, so prefer its try-with-resources form.</li>
+ *   <li>{@link SharedQuotaLimiter} — a fixed window whose budget is shared between instances through
+ *       a {@link QuotaStore}. It is created through its own builder, not {@link RateLimiters}, because
+ *       it needs a store and starts with a zero local balance.</li>
  * </ul>
  *
  * <p>Rejected requests are the caller's business: a {@code false} return means "do not perform the

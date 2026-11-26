@@ -174,12 +174,81 @@ bounded by the operating system's timer, which is fine for anything above a few 
 second. For very low rates (a few permits per hour) a limit is enforced to within a scheduling tick,
 not to the nanosecond.
 
-## What this library is not
+## Shared quota: a fixed window across instances
 
-It is a **single-JVM** limiter. Two application instances each get their own bucket, so "100 per
-second" means 100 per second per instance. That is the correct behaviour for protecting a process's
-own resources, and it is why the library needs no Redis, no network call and no configuration server.
+The six limiters above keep their counters inside one process, so five instances enforce five times
+the limit. `SharedQuotaLimiter` moves the count into a centralized store (`QuotaStore`) without
+touching it on the request path:
 
-When you need a cluster-wide limit, the usual approach is to keep the fast local limiter in front
-(absorbs bursts, no latency) and add a shared counter behind it — Redis with an atomic `INCR` plus
-`PEXPIRE`, or a gateway-level limit.
+- An instance **fetches a batch** of permits from the store and spends them locally without a lock,
+  refetching only when the batch runs out or the window ends.
+- The store has one atomic operation, `acquire(window, limit, requested)`: within window `w`, under a
+  total limit, take up to `requested` permits and return how many were actually taken. Within the same
+  window, `release(window, permits)` returns unused ones. The library ships only a `ConcurrentHashMap`
+  in-memory implementation (for tests and examples) and no external backend.
+- The window id is `Math.floorDiv(clock.millis(), windowMillis)`, so instances agree on "which window
+  is this" — the reason the `System.nanoTime()` approach of `FixedWindowLimiter` does not work here.
+  A `java.time.Clock` is injected. A window length that is not a whole number of milliseconds is
+  rejected, since flooring would leave windows of unequal length.
+
+**Clock skew.** Real boundaries shift with each host's clock. If one instance runs `s` milliseconds
+fast, then within the skew region any real second admits at most `limit × (1 + ⌈s / windowMillis⌉)`
+permits. With a 1 second window, a 40 ms skew and `limit = 100`, that is at most 200 in any real
+second, and the extra window exists only for the first 40 ms of it. Keep skew well below the window
+length.
+
+**Batch size.** The batch is configurable but clamped to `max(1, limit / 2)`: a fixed batch lets the
+first instance monopolize most of the window, while `limit / expectedInstances` adds another
+configuration knob. The clamp is a simple/fair compromise — `limit = 100` with a batch of 30 becomes
+50, and `limit = 1` with a batch of 5 becomes 1.
+
+**Interleavings.**
+
+- When two threads find the local balance short at the same time, only one fetch is in flight per
+  instance (guarded by an `AtomicBoolean`); the other **fails closed** instead of waiting to reuse the
+  result, so no rejection path blocks. The store is called exactly once for the round.
+- A fetch that crosses the boundary still belongs to the window it started in: a fetch begun at 999 ms
+  for window `w` that returns 10 permits at 1001 ms still counts those 10 against `w`, and they are
+  forfeited with `w`. Window `w+1` starts at a zero local balance and its store counter is untouched
+  until a fetch is made for it.
+- Unspent local permits are forfeited at the boundary, never pushed back into the old window: at most
+  one effective batch per instance per window.
+- `close()` returns the local balance to the store; after that `tryAcquire` always returns `false` and
+  `availablePermits()` is 0. A fetch in flight during `close()` is returned to the store rather than
+  left in the closed instance. After all interleavings, the store's count for the window equals what
+  the two instances actually admitted.
+
+**Store failures.** A `RuntimeException` from the store never crashes the caller. The default
+`REJECT` fails closed, so the global limit can never be exceeded; `CONSERVATIVE_SHARE` admits while
+the instance has granted less than `limit / expectedInstances` in the window, counting permits it had
+already obtained from the store. Failing closed is the default because the conservative share can
+exceed the intended per-instance share after a mid-window failure, while failing closed cannot. When
+the store recovers, permits admitted while degraded are back-filled before any new batch is taken,
+and the back-filled permits are not used for admission. If the window no longer has room for the
+whole back-fill, the remainder stays pending and is retried on the next fetch, so the store is never
+charged past its limit.
+
+**Invariants.**
+
+- Local deductions are lock-free: the truncated window tag sits in the high 32 bits of an `AtomicLong`
+  and the balance in the low 32. The store always receives the **full** id (with a 100 ms window,
+  `2026-01-01T00:00:00Z` is `17672256000`, past 32 bits; truncated to `492386816`, which only
+  distinguishes windows locally).
+- Nothing is logged. `isDegraded()`, `storeFailureCount()` and `lastStoreFailure()` expose the state;
+  an exception message may carry a connection string and credentials, so only the exception's class
+  name is kept.
+- `availablePermits()` reports only the current window's local balance, never touches the store, and
+  reports 0 once the window has rolled over.
+- It is not part of the `RateLimiters` factory or the `everyImplementationHonoursTheSharedContract`
+  test: that contract requires `availablePermits() >= 1` right after construction, while a fresh
+  `SharedQuotaLimiter` has a zero local balance until its first fetch.
+
+## What this library is not (for the single-process limiters)
+
+Apart from `SharedQuotaLimiter`, these are **single-JVM** limiters. Two application instances each
+get their own bucket, so "100 per second" means 100 per second per instance. That is the correct
+behaviour for protecting a process's own resources, and it is why these algorithms need no Redis, no
+network call and no configuration server.
+
+For a cluster-wide limit, use `SharedQuotaLimiter` with a real shared store, or keep the usual approach
+of a fast local limiter in front and a shared counter behind it.

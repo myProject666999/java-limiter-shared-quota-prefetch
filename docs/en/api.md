@@ -132,6 +132,52 @@ try-with-resources block, or `execute()`/`call()`, which acquire and release aro
 `execute()` and `call()` throw `IllegalStateException` when every slot is busy; `call()` also wraps a
 checked exception thrown by the task in an `IllegalStateException` with the original as its cause.
 
+## `SharedQuotaLimiter`
+
+```java
+static Builder builder(String name, int maxPermits, Duration window, QuotaStore store);
+static SharedQuotaLimiter create(String name, int maxPermits, Duration window, int batch,
+                                 QuotaStore store);
+
+int maxPermits();
+int batchSize();          // effective batch, after clamping to max(1, maxPermits / 2)
+long windowMillis();
+boolean isDegraded();     // the most recent store call failed
+int storeFailureCount();
+String lastStoreFailure(); // exception class name only, never the message
+boolean isClosed();
+void close();             // returns the unspent local balance to the store
+
+Builder batch(int batch);
+Builder clock(Clock clock);           // default Clock.systemUTC()
+Builder expectedInstances(int n);      // default 1, used by the conservative share
+Builder onStoreFailure(StoreFailurePolicy policy); // default REJECT
+```
+
+Fixed window across instances. Each instance fetches a batch from the store and spends it locally, so
+the store is called once per batch, not once per request. The window id is
+`Math.floorDiv(clock.millis(), windowMillis)`; a window length that is not a whole number of
+milliseconds is rejected. The store always receives the full id; only the local 32-bit tag is
+truncated. Unspent permits are forfeited at the window boundary (at most one effective batch per
+instance per window). While a fetch is in flight, a second thread on the same instance fails closed
+instead of waiting. A batch fetched across a boundary stays in the window it was fetched for.
+
+`StoreFailurePolicy.REJECT` (default) rejects when the store throws;
+`CONSERVATIVE_SHARE` admits while the instance has granted less than `limit / expectedInstances` in the
+window (counting permits it already fetched). The degraded state is exposed through the getters above,
+which never contain the exception message. `close()` returns the local balance and makes every later
+`tryAcquire` return `false`.
+
+## `QuotaStore` (interface)
+
+```java
+int acquire(long window, int limit, int requested); // atomic; returns what was actually taken
+void release(long window, int permits);             // atomic; same window only
+```
+
+The two atomic operations a shared backend must provide. The library ships `InMemoryQuotaStore` (a
+`synchronized` map, for tests, examples and single-process use) and no external backend.
+
 ## Exceptions
 
 | Exception | When |
@@ -160,6 +206,7 @@ configuration.
 | `SlidingWindowLimiter` | `slotCount` atomic reads, 1 CAS, plus one extra read for the rollback check |
 | `WarmUpTokenBucketLimiter` | 1 atomic read, 1 CAS (the ramp is computed from the clock) |
 | `ConcurrencyLimiter` | 1 atomic read, 1 CAS |
+| `SharedQuotaLimiter` | 1 atomic read, 1 CAS while the local balance lasts; the store is reached only when it runs out |
 
 No method allocates on the accepted or rejected path (a rejected blocking call allocates nothing
 either; the blocking call parks the thread).

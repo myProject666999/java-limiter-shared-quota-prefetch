@@ -4,6 +4,31 @@ All notable changes to this project are documented in this file.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- `SharedQuotaLimiter` — a fixed-window limiter whose budget is shared between instances through a
+  `QuotaStore`. Permits are fetched in batches and spent locally, so the store is called once per
+  batch, not once per request. Window ids come from an injected `java.time.Clock`
+  (`floorDiv(clock.millis(), windowMillis)`), the batch is clamped to `max(1, limit / 2)`, unspent
+  permits are forfeited at the boundary, and `close()` returns the remaining balance to the store.
+  Store failures never reach the caller and can be handled with `REJECT` (default) or
+  `CONSERVATIVE_SHARE`; the degraded state exposes only the exception class name.
+- `QuotaStore` — the two-operation interface an external backend implements: atomic
+  `acquire(window, limit, requested)` and same-window `release(window, permits)`.
+- `InMemoryQuotaStore` — a `synchronized` map implementing `QuotaStore`, for tests, examples and
+  single-process use. It evicts expired windows, so at most two windows are tracked at any time.
+- 32 new tests bringing the suite to 90 cases: batching across instances, boundary-crossing fetches,
+  concurrent fetch ownership, close/acquire interleavings, clock-skew window ids and store-failure
+  handling, all driven by a mutable `Clock` and no `sleep`.
+
+### Notes
+
+- `SharedQuotaLimiter` is not added to the `RateLimiters` factory or to the shared contract test: a
+  fresh instance has a zero local balance until its first fetch, while that test requires a free
+  permit right after construction.
+
 ## [1.0.0] — 2026-10-21
 
 First release: one module, one jar, zero third-party runtime dependencies.
